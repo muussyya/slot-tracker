@@ -356,6 +356,14 @@ function updateFormDiff() {
 form.invest.addEventListener('input', updateFormDiff);
 form.payout.addEventListener('input', updateFormDiff);
 form.games.addEventListener('input', updateFormDiff);
+// 本数を入力したら投資枚数を自動計算((貯メダル本数 + 現金本数) × 46)。両方空欄なら投資枚数は触らない
+function fillInvestFromSticks() {
+  const ms = toNum(form.medalSticks.value), cs = toNum(form.cashSticks.value);
+  if (ms == null && cs == null) return;
+  if ((ms != null && ms < 0) || (cs != null && cs < 0)) return;
+  form.invest.value = ((ms || 0) + (cs || 0)) * COINS_PER_STICK;
+}
+for (const k of STICK_FIELDS) form[k].addEventListener('input', fillInvestFromSticks);
 for (const k of [...STICK_FIELDS, 'hall', 'date']) form[k].addEventListener('input', updateFormDiff);
 
 form.addEventListener('submit', e => {
