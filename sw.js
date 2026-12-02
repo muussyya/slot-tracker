@@ -1,8 +1,8 @@
 // アプリ更新時は VERSION と index.html の ?v= を変更するとキャッシュが入れ替わる
-const VERSION = 'v4';
+const VERSION = 'v5';
 const CACHE = 'slot-tracker-' + VERSION;
 const ASSETS = [
-  './', './index.html', './style.css?v=4', './app.js?v=4', './manifest.webmanifest',
+  './', './index.html', './style.css?v=5', './app.js?v=5', './manifest.webmanifest',
   './icons/icon.svg', './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png',
 ];
 self.addEventListener('install', e => {

@@ -5,6 +5,15 @@ const STORAGE_KEY = 'slotTracker.records.v1';
 const NUM_FIELDS = ['invest', 'payout', 'games', 'bbSolo', 'bbCombo', 'rbSolo', 'rbCombo', 'grape', 'cherry', 'rareCherry', 'oneCoin'];
 const OPT_FIELDS = ['games', 'bbSolo', 'bbCombo', 'rbSolo', 'rbCombo', 'grape', 'cherry', 'rareCherry', 'oneCoin'];
 
+// 円換算の補正: 現金は1000円で46枚しか出ないため、現金1本ごとに(52−46)=6枚を差し引いてから円に換算する。
+// 貯メダルは交換率どおりなので補正しない。差枚・確率・機械割は従来どおり補正なし
+const STICK_FIELDS = ['medalSticks', 'cashSticks'];
+const COINS_PER_STICK = 46;   // 1本 = 46枚(現金なら1000円)
+const CASH_GAP = 6;           // 現金1本あたりのズレ(52枚 − 46枚)
+const MAX_MEDAL_STICKS = 10;
+const MEDAL_DAILY_CAP = 460;  // 未入力の記録を推定するときの1日の貯メダル上限(枚)
+const ESTIMATE_HALL = 'アミューズ浅草';
+
 // 確率項目の定義: parts のすべてが入力されている実戦だけを集計対象にする
 const PROB_DEFS = [
   { group: 'ボーナス', label: '単独BB', parts: ['bbSolo'] },
@@ -32,6 +41,7 @@ const DEFAULT_CATS = {
 /* ============ ストレージ ============ */
 let records = load();
 let kb = loadKakeibo();
+let adjCache = null; // 記録ID → 円換算の補正枚数(records が変わる save() で作り直す)
 
 function load() {
   try {
@@ -44,6 +54,7 @@ function load() {
   }
 }
 function save() {
+  adjCache = null;
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
   } catch (e) {
@@ -64,6 +75,11 @@ function normalize(r) {
   for (const f of NUM_FIELDS) out[f] = toNum(r[f]);
   if (out.invest == null) out.invest = 0;
   if (out.payout == null) out.payout = 0;
+  // 貯メダル本数・現金本数(任意)。未入力は項目自体を持たせない(古いデータとの区別のため)
+  for (const f of STICK_FIELDS) {
+    const n = toNum(r[f]);
+    if (n != null && Number.isInteger(n) && n >= 0) out[f] = n;
+  }
   return out;
 }
 function toNum(v) {
@@ -158,7 +174,35 @@ const sum = (arr, f) => arr.reduce((a, r) => a + (typeof f === 'function' ? f(r)
 // 差枚 → 円(保存はせず表示時に計算)
 const yenOf = diff => Math.round((diff * 1000) / kb.settings.rate);
 const yen = n => signed(n) + '円';
-const yenSmall = diff => { const y = yenOf(diff); return `<small class="yen ${cls(y)}">${yen(y)}</small>`; };
+const yenSmall = y => `<small class="yen ${cls(y)}">${yen(y)}</small>`;
+
+/* ---- 円換算の補正(現金本数 × 6枚) ---- */
+const hasSticks = r => r.medalSticks != null || r.cashSticks != null;
+const isEstimateHall = h => String(h || '').normalize('NFKC').replace(/\s/g, '').includes(ESTIMATE_HALL);
+// list の各記録の補正枚数を返す。記録ごとに計算し、合計はその合算にする。
+// ・本数の入力あり: 現金本数 × 6(片方が空欄なら0本)
+// ・未入力でアミューズ浅草: 同じ日の未入力の記録に、記録順(保存の配列順)で合計460枚まで貯メダルを割り当て、
+//   超えた投資を現金とみなす(推定は計算時だけで保存はしない。端数はそのまま)
+// ・未入力でそれ以外のホール: 0
+function cashAdjMap(list) {
+  const m = new Map(), medalLeft = new Map();
+  for (const r of list) {
+    let cash = 0;
+    if (hasSticks(r)) {
+      cash = r.cashSticks || 0;
+    } else if (isEstimateHall(r.hall)) {
+      const left = medalLeft.has(r.date) ? medalLeft.get(r.date) : MEDAL_DAILY_CAP;
+      const medal = Math.min(Math.max(r.invest || 0, 0), left);
+      medalLeft.set(r.date, left - medal);
+      cash = ((r.invest || 0) - medal) / COINS_PER_STICK;
+    }
+    m.set(r.id, cash * CASH_GAP);
+  }
+  return m;
+}
+const adjOf = r => (adjCache || (adjCache = cashAdjMap(records))).get(r.id) || 0;
+const adjDiffOf = r => diffOf(r) - adjOf(r);            // 円換算用の補正後差枚(枚数の表示には使わない)
+const yenOfRecs = recs => yenOf(sum(recs, adjDiffOf)); // 補正後差枚を合算してから円に丸める
 const monthLabel = m => `${+m.slice(0, 4)}年${+m.slice(5, 7)}月`;
 function shiftMonth(m, d) {
   const dt = new Date(+m.slice(0, 4), +m.slice(5, 7) - 1 + d, 1);
@@ -210,7 +254,7 @@ function calcMoney(recs) {
   const wins = recs.filter(r => diffOf(r) > 0).length;
   const gamesRecs = recs.filter(r => r.games != null);
   return {
-    count: recs.length, days, invest, payout, diff: payout - invest, wins,
+    count: recs.length, days, invest, payout, diff: payout - invest, yen: yenOfRecs(recs), wins,
     games: sum(gamesRecs, 'games'),
     winRate: recs.length ? (wins / recs.length) * 100 : 0,
     wari: calcWari(recs),
@@ -221,7 +265,7 @@ function moneyHTML(m) {
   return `
     <div class="kv">
       <div><span>差枚</span><b class="${cls(m.diff)}">${signed(m.diff)}枚</b></div>
-      <div><span>円換算</span><b class="${cls(m.diff)}">${yen(yenOf(m.diff))}</b></div>
+      <div><span>円換算</span><b class="${cls(m.yen)}">${yen(m.yen)}</b></div>
       <div><span>実戦数</span><b>${m.count}回</b></div>
       <div><span>稼働日数</span><b>${m.days}日</b></div>
       <div><span>投資</span><b>${fmt(m.invest)}枚</b></div>
@@ -295,7 +339,13 @@ function updateFormDiff() {
   const el = $('#form-diff');
   if (inv == null && pay == null) { el.textContent = '—'; el.className = ''; $('#form-wari').textContent = ''; return; }
   const d = (pay || 0) - (inv || 0);
-  el.textContent = `${signed(d)}枚(${yen(yenOf(d))})`;
+  // 円換算は保存後と同じ補正をかける(同じ日の記録も含めて計算)
+  const tmp = normalize({ ...Object.fromEntries(new FormData(form)), machine: '_', date: form.date.value || today(), id: form.id.value || '_new' });
+  const list = records.filter(r => r.id !== tmp.id);
+  const i = records.findIndex(r => r.id === tmp.id);
+  list.splice(i < 0 ? list.length : i, 0, tmp);
+  const y = yenOf(d - (cashAdjMap(list).get(tmp.id) || 0));
+  el.textContent = `${signed(d)}枚(${yen(y)})`;
   el.className = cls(d);
   const g = toNum(form.games.value);
   const w = g > 0 ? calcWari([{ games: g, invest: inv || 0, payout: pay || 0 }]).rate : null;
@@ -306,6 +356,7 @@ function updateFormDiff() {
 form.invest.addEventListener('input', updateFormDiff);
 form.payout.addEventListener('input', updateFormDiff);
 form.games.addEventListener('input', updateFormDiff);
+for (const k of [...STICK_FIELDS, 'hall', 'date']) form[k].addEventListener('input', updateFormDiff);
 
 form.addEventListener('submit', e => {
   e.preventDefault();
@@ -315,9 +366,19 @@ form.addEventListener('submit', e => {
       alert('数値の入力が正しくありません'); return;
     }
   }
+  for (const k of STICK_FIELDS) {
+    const n = toNum(fd[k]);
+    if (fd[k] !== '' && (n == null || !Number.isInteger(n) || n < 0)) { alert('本数は0以上の整数で入力してください'); return; }
+  }
+  if (toNum(fd.medalSticks) > MAX_MEDAL_STICKS) { alert(`貯メダル本数は${MAX_MEDAL_STICKS}本までです`); return; }
   const editing = !!fd.id;
   const rec = normalize({ ...fd, id: fd.id || uid(), updatedAt: Date.now() });
   if (!rec) return;
+  if (hasSticks(rec)) {
+    const ms = rec.medalSticks || 0, cs = rec.cashSticks || 0, coins = (ms + cs) * COINS_PER_STICK;
+    if (coins !== rec.invest &&
+        !confirm(`貯メダル${ms}本 + 現金${cs}本 = ${fmt(coins)}枚 ですが、投資枚数は${fmt(rec.invest)}枚です。\nこのまま保存しますか?`)) return;
+  }
   if (editing) {
     const i = records.findIndex(r => r.id === rec.id);
     if (i >= 0) records[i] = rec; else records.push(rec);
@@ -325,7 +386,7 @@ form.addEventListener('submit', e => {
     records.push(rec);
   }
   save();
-  toast(editing ? '更新しました' : `記録しました(${signed(diffOf(rec))}枚 / ${yen(yenOf(diffOf(rec)))})`);
+  toast(editing ? '更新しました' : `記録しました(${signed(diffOf(rec))}枚 / ${yen(yenOfRecs([rec]))})`);
   const detailOpen = $('#detail').open;
   resetForm(true);
   $('#detail').open = detailOpen;
@@ -338,7 +399,7 @@ function editRecord(id) {
   if (!r) return;
   form.id.value = r.id;
   for (const k of ['date', 'hall', 'machine', 'tableNo', 'memo']) form[k].value = r[k] || '';
-  for (const k of NUM_FIELDS) form[k].value = r[k] ?? '';
+  for (const k of [...NUM_FIELDS, ...STICK_FIELDS]) form[k].value = r[k] ?? '';
   $('#detail').open = OPT_FIELDS.slice(1).some(k => r[k] != null);
   $('#btn-save').textContent = '更新する';
   $('#btn-cancel').hidden = false;
@@ -377,8 +438,8 @@ function renderList() {
   const list = sortedRecords().filter(r => (!fm || r.date.startsWith(fm)) && (!fma || r.machine === fma));
   const el = $('#list');
   if (!list.length) { el.innerHTML = '<div class="empty">記録がありません</div>'; return; }
-  const tot = sum(list, diffOf);
-  el.innerHTML = `<p class="hint">${list.length}件 / 差枚合計 <b class="${cls(tot)}">${signed(tot)}枚</b>(<b class="${cls(tot)}">${yen(yenOf(tot))}</b>)</p>` +
+  const tot = sum(list, diffOf), totY = yenOfRecs(list);
+  el.innerHTML = `<p class="hint">${list.length}件 / 差枚合計 <b class="${cls(tot)}">${signed(tot)}枚</b>(<b class="${cls(totY)}">${yen(totY)}</b>)</p>` +
     list.slice(0, listLimit).map(r => {
       const d = diffOf(r);
       const w = calcWari([r]).rate;
@@ -388,7 +449,7 @@ function renderList() {
           <div class="t1"><span class="chev">${open ? '▾' : '▸'}</span>${esc(r.machine)} <small>${esc(r.tableNo)}番</small></div>
           <div class="t2">${r.date} ・ ${esc(r.hall)}${r.games != null ? ' ・ ' + fmt(r.games) + 'G' : ''}${w != null ? ` ・ <span class="${wariCls(w)}">${wariText(w)}</span>` : ''}${r.memo ? ' ・ ' + esc(r.memo) : ''}</div>
         </div>
-        <div class="d ${cls(d)}">${signed(d)}${yenSmall(d)}</div>
+        <div class="d ${cls(d)}">${signed(d)}${yenSmall(yenOfRecs([r]))}</div>
         <div class="acts">
           <button class="iconbtn" data-edit="${r.id}" aria-label="編集">✎</button>
           <button class="iconbtn" data-del="${r.id}" aria-label="削除">🗑</button>
@@ -400,12 +461,15 @@ function renderList() {
 }
 // 1回の実戦の詳細(機種別サマリーと同じ確率表を、この実戦だけで計算)
 function recordDetailHTML(r) {
-  const d = diffOf(r), w = calcWari([r]).rate;
+  const d = diffOf(r), w = calcWari([r]).rate, y = yenOfRecs([r]);
+  const sticks = hasSticks(r) ? `貯メダル${r.medalSticks || 0}本 / 現金${r.cashSticks || 0}本` : isEstimateHall(r.hall) ? '未入力(推定)' : '未入力';
   return `<div class="kv">
       <div><span>投資</span><b>${fmt(r.invest)}枚</b></div>
       <div><span>回収</span><b>${fmt(r.payout)}枚</b></div>
       <div><span>差枚</span><b class="${cls(d)}">${signed(d)}枚</b></div>
-      <div><span>円換算</span><b class="${cls(d)}">${yen(yenOf(d))}</b></div>
+      <div><span>円換算</span><b class="${cls(y)}">${yen(y)}</b></div>
+      <div><span>投資の内訳</span><b>${sticks}</b></div>
+      <div><span>現金補正</span><b>${adjOf(r) ? '−' + (Math.round(adjOf(r) * 10) / 10).toLocaleString('ja-JP') + '枚' : 'なし'}</b></div>
       <div><span>総回転数</span><b>${r.games ? fmt(r.games) + 'G' : '—'}</b></div>
       <div><span>機械割</span><b class="${wariCls(w)}">${wariText(w)}</b></div>
     </div>
@@ -442,7 +506,7 @@ function renderMachine() {
       <summary>
         <span class="sum-head" style="display:inline-flex;width:calc(100% - 20px)">
           <span>${esc(m)}</span>
-          <b class="${cls(money.diff)}">${signed(money.diff)}枚 <small>(${yen(yenOf(money.diff))})</small></b>
+          <b class="${cls(money.diff)}">${signed(money.diff)}枚 <small>(${yen(money.yen)})</small></b>
         </span>
       </summary>
       ${moneyHTML(money)}
@@ -457,17 +521,17 @@ function renderTotal() {
   const money = calcMoney(records);
   const thisMonth = today().slice(0, 7);
   const mRecs = records.filter(r => r.date.startsWith(thisMonth));
-  const mDiff = sum(mRecs, diffOf);
+  const mDiff = sum(mRecs, diffOf), mYen = yenOfRecs(mRecs);
   const byMachine = machines().map(m => {
     const rs = records.filter(r => r.machine === m);
-    return { m, n: rs.length, diff: sum(rs, diffOf), wari: calcWari(rs).rate };
+    return { m, n: rs.length, diff: sum(rs, diffOf), yen: yenOfRecs(rs), wari: calcWari(rs).rate };
   }).sort((a, b) => b.diff - a.diff);
 
   el.innerHTML = `
     <div class="card">
       <div class="sum-head"><h3>累計収支</h3><span class="big ${cls(money.diff)}">${signed(money.diff)}枚</span></div>
-      <div class="sum-head"><span class="hint" style="margin:0">円換算(1000円=${kb.settings.rate}枚)</span><b class="${cls(money.diff)}">${yen(yenOf(money.diff))}</b></div>
-      <div class="sum-head"><span class="hint" style="margin:0">今月(${thisMonth.replace('-', '/')})</span><b class="${cls(mDiff)}">${signed(mDiff)}枚 / ${yen(yenOf(mDiff))}</b></div>
+      <div class="sum-head"><span class="hint" style="margin:0">円換算(1000円=${kb.settings.rate}枚)</span><b class="${cls(money.yen)}">${yen(money.yen)}</b></div>
+      <div class="sum-head"><span class="hint" style="margin:0">今月(${thisMonth.replace('-', '/')})</span><b class="${cls(mDiff)}">${signed(mDiff)}枚 / ${yen(mYen)}</b></div>
       ${moneyHTML(money)}
     </div>
     <div class="card">
@@ -479,7 +543,7 @@ function renderTotal() {
       <h3>機種別収支</h3>
       <table class="list">
         <tr><th>機種</th><th>実戦</th><th>差枚</th><th>円換算</th><th>機械割</th></tr>
-        ${byMachine.map(x => `<tr><td>${esc(x.m)}</td><td>${x.n}</td><td class="${cls(x.diff)}">${signed(x.diff)}</td><td class="${cls(x.diff)}">${yen(yenOf(x.diff))}</td><td class="${wariCls(x.wari)}">${wariText(x.wari)}</td></tr>`).join('')}
+        ${byMachine.map(x => `<tr><td>${esc(x.m)}</td><td>${x.n}</td><td class="${cls(x.diff)}">${signed(x.diff)}</td><td class="${cls(x.yen)}">${yen(x.yen)}</td><td class="${wariCls(x.wari)}">${wariText(x.wari)}</td></tr>`).join('')}
       </table>
     </div>`;
 }
@@ -506,11 +570,11 @@ function renderGraph() {
     map.get(k).push(r);
   }
   const keys = [...map.keys()].sort();
-  let acc = 0;
+  let acc = 0, accAdj = 0;
   const data = keys.map(k => {
-    const rs = map.get(k), v = sum(rs, diffOf);
-    acc += v;
-    return { k, v, cum: acc, wari: calcWari(rs).rate };
+    const rs = map.get(k), v = sum(rs, diffOf), a = sum(rs, adjDiffOf);
+    acc += v; accAdj += a;
+    return { k, v, cum: acc, y: yenOf(a), ycum: yenOf(accAdj), wari: calcWari(rs).rate };
   });
 
   const shown = graphMode === 'day' ? data.slice(-60) : data; // 日別は直近60日
@@ -521,7 +585,7 @@ function renderGraph() {
     <h2 class="sec">${graphMode === 'month' ? '月別' : '日別'}一覧</h2>
     <table class="list">
       <tr><th>${graphMode === 'month' ? '月' : '日付'}</th><th>差枚</th><th>累計</th><th>機械割</th></tr>
-      ${tbl.map(d => `<tr><td>${d.k}</td><td class="${cls(d.v)}">${signed(d.v)}${yenSmall(d.v)}</td><td class="${cls(d.cum)}">${signed(d.cum)}${yenSmall(d.cum)}</td><td class="${wariCls(d.wari)}">${wariText(d.wari)}</td></tr>`).join('')}
+      ${tbl.map(d => `<tr><td>${d.k}</td><td class="${cls(d.v)}">${signed(d.v)}${yenSmall(d.y)}</td><td class="${cls(d.cum)}">${signed(d.cum)}${yenSmall(d.ycum)}</td><td class="${wariCls(d.wari)}">${wariText(d.wari)}</td></tr>`).join('')}
     </table>` : '';
 }
 
@@ -621,8 +685,9 @@ function catName(type, id) {
 
 // 期間(''=全期間 / 'YYYY-MM' / 'YYYY-MM-DD')の集計
 // 手元に残る額 = スロット換金額(円) + スロット以外の収入 − 支出
+// s.adj = 記録ごとに現金補正をかけた差枚の合算(円換算はこちらで行う。s.diff は表示用の補正なし差枚)
 function finishStats(s) {
-  s.slot = yenOf(s.diff);
+  s.slot = yenOf(s.adj);
   s.daily = s.income - s.expense;
   s.hand = s.slot + s.daily;
   return s;
@@ -633,6 +698,7 @@ function periodStats(prefix) {
   return finishStats({
     recs, ents,
     diff: sum(recs, diffOf),
+    adj: sum(recs, adjDiffOf),
     income: sum(ents.filter(e => e.type === 'income'), 'amount'),
     expense: sum(ents.filter(e => e.type === 'expense'), 'amount'),
   });
@@ -641,10 +707,10 @@ function periodStats(prefix) {
 function bucketStats(keyLen, prefix = '') {
   const m = new Map();
   const get = k => {
-    if (!m.has(k)) m.set(k, { k, diff: 0, income: 0, expense: 0, n: 0 });
+    if (!m.has(k)) m.set(k, { k, diff: 0, adj: 0, income: 0, expense: 0, n: 0 });
     return m.get(k);
   };
-  for (const r of records) if (r.date.startsWith(prefix)) { const b = get(r.date.slice(0, keyLen)); b.diff += diffOf(r); b.n++; }
+  for (const r of records) if (r.date.startsWith(prefix)) { const b = get(r.date.slice(0, keyLen)); b.diff += diffOf(r); b.adj += adjDiffOf(r); b.n++; }
   for (const e of kb.entries) if (e.date.startsWith(prefix)) get(e.date.slice(0, keyLen))[e.type] += e.amount;
   return [...m.values()].map(finishStats).sort((a, b) => b.k.localeCompare(a.k));
 }
@@ -809,7 +875,7 @@ function summaryHTML(s, title) {
   return `<div class="card">
     <h3>${title}</h3>
     <div class="sumrows">
-      <div class="row"><span>スロットの換金額<small>差枚 ${signed(s.diff)}枚 ・ 1000円=${kb.settings.rate}枚</small></span><b class="${cls(s.slot)}">${yen(s.slot)}</b></div>
+      <div class="row"><span>スロットの換金額<small>差枚 ${signed(s.diff)}枚${Math.round(s.diff - s.adj) ? `(現金補正 −${fmt(s.diff - s.adj)}枚)` : ''} ・ 1000円=${kb.settings.rate}枚</small></span><b class="${cls(s.slot)}">${yen(s.slot)}</b></div>
       <div class="row"><span>スロット以外の収入</span><b>${fmt(s.income)}円</b></div>
       <div class="row"><span>支出合計</span><b>${fmt(s.expense)}円</b></div>
       <div class="row total"><span>手元に残る額</span><b class="big ${cls(s.hand)}">${yen(s.hand)}</b></div>
